@@ -1,0 +1,31 @@
+{
+  "name": "discord-gmod-monitor",
+  "version": "1.0.0",
+  "description": "A Discord bot to monitor GMod server status and players.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "keywords": [
+    "discord",
+    "bot",
+    "gmod",
+    "garrysmod",
+    "monitoring",
+    "source-engine"
+  ],
+  "author": "Etherinus",
+  "license": "ISC",
+  "dependencies": {
+    "axios": "^1.6.8",
+    "discord.js": "^14.14.1",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=16.9.0"
+  }
+}
