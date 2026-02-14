@@ -1,64 +1,119 @@
-const axios = require('axios');
+﻿const axios = require('axios');
+const { BATTLEMETRICS_TIMEOUT_MS } = require('../utils/constants');
+const { createLogger } = require('../utils/logger');
+
+const logger = createLogger('BattleMetricsService');
+const SERVER_ID_PATTERN = /^\d+$/;
+
+const apiClient = axios.create({
+    baseURL: 'https://api.battlemetrics.com',
+    timeout: BATTLEMETRICS_TIMEOUT_MS,
+    headers: { 'User-Agent': 'Gmod-Monitoring-Bot/1.0'},
+});
+
+function isValidServerId(serverId) {
+    return typeof serverId === 'string' && SERVER_ID_PATTERN.test(serverId);
+}
+
+function buildPlayersMap(included = []) {
+    const players = new Map();
+
+    for (const item of included) {
+        if (item?.type !== 'player') {
+            continue;
+        }
+
+        if (item.id && item.attributes?.name) {
+            players.set(item.id, item.attributes.name);
+        }
+    }
+
+    return players;
+}
+
+function extractActiveSessions(included = [], playersMap) {
+    const activeSessions = new Map();
+
+    for (const item of included) {
+        if (item?.type !== 'session') {
+            continue;
+        }
+
+        const startTime = item.attributes?.start;
+        const stopTime = item.attributes?.stop;
+        if (!startTime || stopTime) {
+            continue;
+        }
+
+        const playerId = item.relationships?.player?.data?.id;
+        if (!playerId || !playersMap.has(playerId)) {
+            continue;
+        }
+
+        const previous = activeSessions.get(playerId);
+        if (!previous || new Date(startTime) < new Date(previous)) {
+            activeSessions.set(playerId, startTime);
+        }
+    }
+
+    return activeSessions;
+}
+
+function toPlayersList(activeSessions, playersMap) {
+    return [...activeSessions.entries()]
+        .map(([id, startTime]) => ({
+            id,
+            name: playersMap.get(id),
+            startTime,
+        }))
+        .sort((left, right) => new Date(left.startTime) - new Date(right.startTime));
+}
 
 async function fetchServerData(serverId) {
-    if (!serverId || !/^\d+$/.test(serverId)) {
-        console.warn(`[BM Service] Invalid server ID format: ${serverId}`);
+    if (!isValidServerId(serverId)) {
+        logger.warn('Invalid server ID format.', { serverId });
         return null;
     }
 
-    const url = `https://api.battlemetrics.com/servers/${serverId}?include=player,session`;
     try {
-        const response = await axios.get(url, { timeout: 10000 });
+        const response = await apiClient.get(`/servers/${serverId}`, {
+            params: { include: 'player,session' },
+        });
 
-        if (response.status !== 200 || !response.data || !response.data.data) {
-             console.warn(`[BM Service] Unsuccessful API response for ${serverId}. Status: ${response.status}`);
-             return null;
+        const serverInfo = response.data?.data;
+        if (!serverInfo) {
+            logger.warn('BattleMetrics response did not include server data.', { serverId });
+            return null;
         }
 
-        const serverInfo = response.data.data;
-        const includedData = response.data.included || [];
+        const included = response.data?.included || [];
+        const playersMap = buildPlayersMap(included);
+        const activeSessions = extractActiveSessions(included, playersMap);
 
-        const playersMap = new Map();
-        const activeSessions = new Map();
-
-        includedData.forEach(item => {
-            if (item.type === 'player' && item.id && item.attributes?.name) {
-                playersMap.set(item.id, item.attributes.name);
-            }
-        });
-
-        includedData.forEach(item => {
-            if (item.type === 'session' && item.attributes?.start && !item.attributes.stop) {
-                const playerId = item.relationships?.player?.data?.id;
-                if (playerId && playersMap.has(playerId)) {
-                    const currentStartTime = item.attributes.start;
-                    if (!activeSessions.has(playerId) || new Date(currentStartTime) < new Date(activeSessions.get(playerId))) {
-                        activeSessions.set(playerId, currentStartTime);
-                    }
-                }
-            }
-        });
-
-        const playersList = Array.from(activeSessions.entries())
-            .map(([playerId, startTime]) => ({
-                id: playerId,
-                name: playersMap.get(playerId),
-                startTime: startTime
-            }))
-            .sort((a, b) => new Date(a.startTime) - new Date(b.startTime));
-
-        return { serverInfo, players: playersList };
-
+        return {
+            serverInfo,
+            players: toPlayersList(activeSessions, playersMap),
+        };
     } catch (error) {
         if (error.response) {
-            console.error(`[BM Service] BattleMetrics API error for ${serverId}. Status: ${error.response.status}. Response: ${JSON.stringify(error.response.data)}`);
+            logger.error('BattleMetrics API returned an error response.', {
+                serverId,
+                status: error.response.status,
+                data: error.response.data,
+            });
         } else if (error.request) {
-            console.error(`[BM Service] No response from BattleMetrics for ${serverId}. Network error or timeout.`);
+            logger.error('BattleMetrics request timed out or received no response.', { serverId });
         } else {
-            console.error(`[BM Service] Error setting up BattleMetrics request for ${serverId}:`, error.message);
+            logger.error('Failed to execute BattleMetrics request.', {
+                serverId,
+                message: error.message,
+            });
         }
+
         return null;
     }
 }
 
-module.exports = { fetchServerData };
+module.exports = {
+    fetchServerData,
+};

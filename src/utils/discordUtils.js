@@ -1,105 +1,126 @@
-const { EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder } = require('discord.js');
-const { MAX_PLAYER_EMBEDS, MAX_PLAYERS_PER_EMBED, MAX_EMBED_DESCRIPTION_LENGTH, COLORS, SELECT_MENU_IDS } = require('./constants');
+const {
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    EmbedBuilder,
+    StringSelectMenuBuilder,
+    StringSelectMenuOptionBuilder,
+} = require('discord.js');
+const {
+    BUTTON_IDS,
+    COLORS,
+    MAX_EMBED_DESCRIPTION_LENGTH,
+    MAX_PLAYER_EMBEDS,
+    MAX_PLAYERS_PER_EMBED,
+    MAX_RECENT_SERVERS,
+    SELECT_MENU_IDS,
+} = require('./constants');
 const { formatDateTime, formatDuration } = require('./timeUtils');
+
+function escapeMarkdown(value) {
+    return String(value).replace(/([`*_~|\\])/g, '\\$1');
+}
+
+function truncate(value, maxLength) {
+    if (value.length <= maxLength) {
+        return value;
+    }
+
+    return `${value.slice(0, maxLength - 3)}...`;
+}
 
 function buildServerEmbed(serverInfo, serverIdFallback = null) {
     const attributes = serverInfo?.attributes;
 
     if (!attributes) {
         return new EmbedBuilder()
-            .setTitle("Server Activity")
+            .setTitle('📡 Server Activity')
             .setColor(COLORS.ERROR)
-            .setDescription(`Could not retrieve data for the server ${serverIdFallback ? `\`${serverIdFallback}\`` : 'with the specified ID'}. The ID might be incorrect or the server is unavailable.`);
+            .setDescription(`❌ Could not retrieve data for server ${serverIdFallback ? `\`${serverIdFallback}\`` : 'with the selected ID'}.`);
     }
 
     const serverName = attributes.name || `Server ${serverInfo.id}`;
     const isOnline = attributes.status === 'online';
-    const ipPort = attributes.ip && attributes.port ? `**${attributes.ip}:${attributes.port}**` : 'IP:Port not found';
     const map = attributes.details?.map || 'Unknown';
     const playersCount = attributes.players ?? 0;
     const maxPlayers = attributes.maxPlayers ?? '?';
-    const playersText = `🗺️ Map: __${map}__\n👥 Players: ${playersCount} / ${maxPlayers}`;
-    const lastUpdate = attributes.updatedAt ? formatDateTime(attributes.updatedAt) : "No data";
+    const ipPort = attributes.ip && attributes.port ? `${attributes.ip}:${attributes.port}` : 'Unknown';
+    const lastUpdate = attributes.updatedAt ? formatDateTime(attributes.updatedAt) : 'No data';
 
-    const description = `**${serverName}**\n`
-        + `${isOnline ? '🟢' : '🔴'} Status: **${isOnline ? 'Online' : 'Offline'}**\n`
-        + `🔗 Address: ${ipPort}\n`
-        + `${playersText}\n\n`
-        + `🕒 Last Update: ${lastUpdate}`;
+    const lines = [
+        `**${escapeMarkdown(serverName)}**`,
+        `${isOnline ? '🟢' : '🔴'} Status: **${isOnline ? 'Online' : 'Offline'}**`,
+        `🌐 Address: **${escapeMarkdown(ipPort)}**`,
+        `🗺️ Map: **${escapeMarkdown(map)}**`,
+        `👥 Players: **${playersCount}/${maxPlayers}**`,
+        '',
+        `🕒 Last Update: ${lastUpdate}`,
+    ];
 
     return new EmbedBuilder()
-        .setTitle("Server Activity")
+        .setTitle('📡 Server Activity')
         .setColor(isOnline ? COLORS.ONLINE : COLORS.OFFLINE)
-        .setDescription(description)
+        .setDescription(lines.join('\n'));
 }
 
-
-function buildPlayerListEmbeds(playersList = [], serverName = 'Server', serverId = null) {
-    const embeds = [];
-    if (!playersList?.length) {
-        const embed = new EmbedBuilder()
+function buildPlayerListEmbeds(players = [], serverName = 'Server', serverId = null) {
+    if (!players.length) {
+        const emptyEmbed = new EmbedBuilder()
             .setTitle(`👥 Players Online: ${serverName}`)
             .setColor(COLORS.INFO)
-            .setDescription("There are no players on the server or the list is unavailable.")
+            .setDescription('😴 No active players or data is unavailable.')
             .setTimestamp();
-        if (serverId) embed.setFooter({ text: `Server ID: ${serverId}` });
-        return [embed];
+
+        if (serverId) {
+            emptyEmbed.setFooter({ text: `Server ID: ${serverId}` });
+        }
+
+        return [emptyEmbed];
     }
 
-    const totalPlayers = playersList.length;
-    let playersProcessed = 0;
-    let currentDescription = "";
-    let currentPagePlayerCount = 0;
+    const embeds = [];
+    let cursor = 0;
 
-    while (playersProcessed < totalPlayers && embeds.length < MAX_PLAYER_EMBEDS) {
-        const player = playersList[playersProcessed];
-        const safeName = (player.name || 'Nameless Player').replace(/([`*_~|\\])/g, '\\$1');
-        const cleanName = safeName.length > 30 ? safeName.substring(0, 27) + '...' : safeName;
-        const playerLine = `\`${formatDuration(player.startTime)}\` - ${cleanName}\n`;
+    while (cursor < players.length && embeds.length < MAX_PLAYER_EMBEDS) {
+        const lines = [];
 
-        if (currentDescription.length + playerLine.length > MAX_EMBED_DESCRIPTION_LENGTH || currentPagePlayerCount >= MAX_PLAYERS_PER_EMBED) {
-            if (currentDescription) {
-                embeds.push(new EmbedBuilder().setColor(COLORS.PLAYER_LIST).setDescription(currentDescription.trim()));
-            }
-            if (embeds.length < MAX_PLAYER_EMBEDS) {
-                currentDescription = playerLine;
-                currentPagePlayerCount = 1;
-                playersProcessed++;
-            } else {
+        while (cursor < players.length && lines.length < MAX_PLAYERS_PER_EMBED) {
+            const player = players[cursor];
+            const name = truncate(escapeMarkdown(player.name || 'Nameless Player'), 30);
+            const playTime = formatDuration(player.startTime);
+            const line = `\`${playTime}\` - ${name}`;
+
+            const nextDescription = [...lines, line].join('\n');
+            if (nextDescription.length > MAX_EMBED_DESCRIPTION_LENGTH) {
                 break;
             }
-        } else {
-            currentDescription += playerLine;
-            currentPagePlayerCount++;
-            playersProcessed++;
+
+            lines.push(line);
+            cursor += 1;
         }
+
+        embeds.push(
+            new EmbedBuilder()
+                .setColor(COLORS.PLAYER_LIST)
+                .setDescription(lines.join('\n'))
+        );
     }
 
-    if (currentDescription && embeds.length < MAX_PLAYER_EMBEDS) {
-        embeds.push(new EmbedBuilder().setColor(COLORS.PLAYER_LIST).setDescription(currentDescription.trim()));
-    }
-
-    if (playersProcessed < totalPlayers && embeds.length > 0) {
+    if (cursor < players.length && embeds.length) {
+        const hiddenCount = players.length - cursor;
         const lastEmbed = embeds[embeds.length - 1];
-        const remaining = totalPlayers - playersProcessed;
-        const remainingText = `\n*...and ${remaining} more ${getPlural(remaining, 'player', 'players', 'players')}*`;
-        let currentDesc = lastEmbed.data.description || '';
+        const suffix = `\n*...and ${hiddenCount} more players*`;
+        const existing = lastEmbed.data.description || '';
 
-        if (currentDesc.length + remainingText.length <= MAX_EMBED_DESCRIPTION_LENGTH) {
-            currentDesc += remainingText;
-        } else {
-            currentDesc = currentDesc.substring(0, MAX_EMBED_DESCRIPTION_LENGTH - remainingText.length - 5) + '...\n' + remainingText;
-        }
-         lastEmbed.setDescription(currentDesc);
+        lastEmbed.setDescription(truncate(existing + suffix, MAX_EMBED_DESCRIPTION_LENGTH));
     }
 
-
-    const totalPages = embeds.length;
     embeds.forEach((embed, index) => {
         if (index === 0) {
-            embed.setTitle(`👥 Players Online: ${serverName} (${totalPlayers})`);
+            embed.setTitle(`👥 Players Online: ${serverName} (${players.length})`);
         }
-        const footerText = `Page ${index + 1}/${totalPages}${serverId ? ` | ID: ${serverId}` : ''}`;
+
+        const footerText = `Page ${index + 1}/${embeds.length}${serverId ? ` | ID: ${serverId}` : ''}`;
         embed.setFooter({ text: footerText });
         embed.setTimestamp();
     });
@@ -107,68 +128,84 @@ function buildPlayerListEmbeds(playersList = [], serverName = 'Server', serverId
     return embeds;
 }
 
+function createPlayerPaginationRow(serverId, ownerUserId, currentPage, totalPages) {
+    const previousPage = Math.max(0, currentPage - 1);
+    const nextPage = Math.min(totalPages - 1, currentPage + 1);
 
-function createServerSelectionMenu(recentServersMap) {
-    const selectMenu = new StringSelectMenuBuilder()
+    const previousButton = new ButtonBuilder()
+        .setCustomId(`${BUTTON_IDS.PLAYER_PAGINATION_PREFIX}:${serverId}:${previousPage}:${ownerUserId}`)
+        .setLabel('⬅️ Back')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(currentPage <= 0);
+
+    const pageIndicator = new ButtonBuilder()
+        .setCustomId(`${BUTTON_IDS.PLAYER_PAGINATION_PREFIX}:noop:${currentPage}:${ownerUserId}`)
+        .setLabel(`Page ${currentPage + 1}/${totalPages}`)
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(true);
+
+    const nextButton = new ButtonBuilder()
+        .setCustomId(`${BUTTON_IDS.PLAYER_PAGINATION_PREFIX}:${serverId}:${nextPage}:${ownerUserId}`)
+        .setLabel('Next ➡️')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(currentPage >= totalPages - 1);
+
+    return new ActionRowBuilder().addComponents(previousButton, pageIndicator, nextButton);
+}
+
+function createServerSelectionMenu(recentServers) {
+    const menu = new StringSelectMenuBuilder()
         .setCustomId(SELECT_MENU_IDS.SERVER_SELECT)
-        .setPlaceholder('Select a server from recently used...');
+        .setPlaceholder('🎮 Select a recently used server');
 
-    const sortedServers = [...recentServersMap.values()].sort((a, b) => b.lastUsed - a.lastUsed);
+    const options = [...recentServers.values()]
+        .sort((left, right) => right.lastUsed - left.lastUsed)
+        .slice(0, MAX_RECENT_SERVERS)
+        .map(server => new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(server.name || `Server ${server.id}`, 100))
+            .setDescription(truncate(`${server.ip || '?'}:${server.port || '?'}`, 100))
+            .setValue(server.id));
 
-    if (sortedServers.length > 0) {
-        sortedServers.forEach(server => {
-            const label = (server.name || `Server ${server.id}`).substring(0, 100);
-            const description = `${server.ip || '?'}:${server.port || '?'}`.substring(0, 100);
-            selectMenu.addOptions(
-                new StringSelectMenuOptionBuilder()
-                    .setLabel(label)
-                    .setDescription(description)
-                    .setValue(server.id)
-                    .setEmoji('🎮')
-            );
-        });
-         selectMenu.setDisabled(false);
-    } else {
-        selectMenu.addOptions(
+    if (options.length === 0) {
+        options.push(
             new StringSelectMenuOptionBuilder()
-                .setLabel("No recent servers")
+                .setLabel('🧭 No recent servers')
+                .setDescription('Run /server <battlemetrics_id> to add one')
                 .setValue(SELECT_MENU_IDS.NO_SERVERS_PLACEHOLDER_VALUE)
-                .setDescription("Use /server [Server ID] to add one")
-                .setEmoji("⚠️")
-        ).setDisabled(true);
+        );
     }
 
-    selectMenu.addOptions(
+    options.push(
         new StringSelectMenuOptionBuilder()
-            .setLabel('Refresh Menu / Reset Monitoring')
-            .setDescription('Show current menu or remove monitoring (Admin only)')
-            .setValue(SELECT_MENU_IDS.RESET_OPTION_VALUE)
-            .setEmoji('🔄')
+            .setLabel('👥 Show Players Online')
+            .setDescription('Open the current server player list')
+            .setValue(SELECT_MENU_IDS.SHOW_PLAYERS_OPTION_VALUE)
     );
 
-    return new ActionRowBuilder().addComponents(selectMenu);
+    options.push(
+        new StringSelectMenuOptionBuilder()
+            .setLabel('♻️ Reset Monitoring')
+            .setDescription('Clear selected server for this channel (Admin only)')
+            .setValue(SELECT_MENU_IDS.RESET_OPTION_VALUE)
+    );
+
+    menu.addOptions(options);
+
+    return new ActionRowBuilder().addComponents(menu);
 }
 
 function createInitialEmbed() {
     return new EmbedBuilder()
-        .setTitle("Server Activity")
-        .setDescription("Use the `/server [Server ID]` command to start monitoring, or select a server from the list below.")
+        .setTitle('📡 Server Activity')
+        .setDescription('Use `/server [battlemetrics_id]` to start monitoring, or choose a recent server below.')
         .setColor(COLORS.INFO)
-        .setFooter({ text: 'Bot is ready!' });
+        .setFooter({ text: '🕘 Waiting for server selection' });
 }
-
-function getPlural(number, one, few, many) {
-    if (number === 1) {
-        return one;
-    }
-
-    return few;
-}
-
 
 module.exports = {
     buildServerEmbed,
     buildPlayerListEmbeds,
-    createServerSelectionMenu,
     createInitialEmbed,
+    createPlayerPaginationRow,
+    createServerSelectionMenu,
 };

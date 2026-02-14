@@ -1,40 +1,36 @@
-function formatDateTime(dateInput) {
-    try {
-        const date = new Date(dateInput);
-        if (isNaN(date.getTime())) return "Invalid date";
-
-        const hours = date.getHours().toString().padStart(2, '0');
-        const minutes = date.getMinutes().toString().padStart(2, '0');
-        const day = date.getDate().toString().padStart(2, '0');
-        const month = (date.getMonth() + 1).toString().padStart(2, '0');
-        const year = date.getFullYear();
-
-        return `${hours}:${minutes} ${day}.${month}.${year}`;
-    } catch {
-        return "Invalid date";
-    }
+﻿function toDate(dateInput) {
+    const date = new Date(dateInput);
+    return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function formatDuration(startTime) {
-    if (!startTime) return '??:??';
-    try {
-        const start = new Date(startTime);
-        const now = new Date();
-        if (isNaN(start.getTime())) return '??:??';
+function formatDateTime(dateInput) {
+    const date = toDate(dateInput);
+    if (!date) {
+        return 'Invalid date';
+    }
 
-        let diffSeconds = Math.max(0, Math.floor((now - start) / 1000));
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const year = date.getFullYear();
 
-        const hours = Math.floor(diffSeconds / 3600);
-        diffSeconds %= 3600;
-        const minutes = Math.floor(diffSeconds / 60);
+    return `${hours}:${minutes} ${day}.${month}.${year}`;
+}
 
-        const hoursString = hours > 0 ? `${hours}` : '0';
-        const minutesString = minutes.toString().padStart(2, '0');
+function formatDuration(startTime, now = new Date()) {
+    const start = toDate(startTime);
+    const end = toDate(now);
 
-        return `${hoursString}:${minutesString}`;
-    } catch {
+    if (!start || !end) {
         return '??:??';
     }
+
+    const diffSeconds = Math.max(0, Math.floor((end.getTime() - start.getTime()) / 1000));
+    const hours = Math.floor(diffSeconds / 3600);
+    const minutes = Math.floor((diffSeconds % 3600) / 60);
+
+    return `${hours}:${String(minutes).padStart(2, '0')}`;
 }
 
 module.exports = {

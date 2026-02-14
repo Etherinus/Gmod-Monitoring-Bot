@@ -1,85 +1,112 @@
-const { SlashCommandBuilder, PermissionsBitField } = require('discord.js');
+const { SlashCommandBuilder, PermissionsBitField, MessageFlags } = require('discord.js');
 const { fetchServerData } = require('../services/BattleMetricsService');
-const { addOrUpdateRecentServer, addOrUpdateMonitoredMessage, deleteMonitoredMessage, getRecentServers } = require('../services/MonitoringStateService');
-const { buildServerEmbed, createServerSelectionMenu, createInitialEmbed } = require('../utils/discordUtils');
+const { addOrUpdateMonitoredMessage, addOrUpdateRecentServer, getMonitoredChannel, getRecentServers } = require('../services/MonitoringStateService');
+const { buildServerEmbed, createInitialEmbed, createServerSelectionMenu } = require('../utils/discordUtils');
+const { createLogger } = require('../utils/logger');
+
+const logger = createLogger('ServerCommand');
+const REQUIRED_BOT_PERMISSIONS = [
+    PermissionsBitField.Flags.ViewChannel,
+    PermissionsBitField.Flags.SendMessages,
+    PermissionsBitField.Flags.EmbedLinks,
+];
+
+function hasRequiredPermissions(interaction) {
+    return REQUIRED_BOT_PERMISSIONS.every(permission => interaction.appPermissions?.has(permission));
+}
+
+async function cleanupPreviousMonitorMessage(channel, channelId) {
+    const existingMonitor = getMonitoredChannel(channelId);
+    if (!existingMonitor?.messageId) {
+        return;
+    }
+
+    const oldMessage = await channel.messages.fetch(existingMonitor.messageId).catch(() => null);
+    if (oldMessage?.deletable) {
+        await oldMessage.delete().catch(() => null);
+    }
+}
 
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('server')
-        .setDescription('Start monitoring a server or show the selection menu.')
-        .addStringOption(option =>
-            option.setName('battlemetrics_id')
-                .setDescription('BattleMetrics server ID (adds the server and starts monitoring - Admin Only)')
-                .setRequired(false)),
+        .setDescription('Start monitoring a BattleMetrics server in this channel.')
+        .addStringOption(option => option
+            .setName('battlemetrics_id')
+            .setDescription('BattleMetrics server ID (admin only)')
+            .setRequired(false)),
 
-    async execute(interaction, client) {
+    async execute(interaction) {
+        if (!interaction.inGuild() || !interaction.channel) {
+            await interaction.reply({
+                content: 'This command can only be used in a guild text channel.',
+                flags: MessageFlags.Ephemeral,
+            });
+            return;
+        }
+
+        if (!hasRequiredPermissions(interaction)) {
+            await interaction.reply({
+                content: 'I need `View Channel`, `Send Messages`, and `Embed Links` permissions here.',
+                flags: MessageFlags.Ephemeral,
+            });
+            return;
+        }
+
         const serverIdInput = interaction.options.getString('battlemetrics_id');
-        const channelId = interaction.channelId;
+        const isAdmin = interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
+
+        if (serverIdInput && !isAdmin) {
+            await interaction.reply({
+                content: 'Only administrators can set a server ID directly.',
+                flags: MessageFlags.Ephemeral,
+            });
+            return;
+        }
+
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
         const channel = interaction.channel;
-
-        if (!channel) {
-            console.error(`[Command Server] Failed to get channel object ${channelId}`);
-            return interaction.reply({ content: 'Failed to execute command: channel not found.', ephemeral: true });
-        }
-
-        if (!interaction.appPermissions?.has(PermissionsBitField.Flags.SendMessages) ||
-            !interaction.appPermissions?.has(PermissionsBitField.Flags.EmbedLinks) ||
-            !interaction.appPermissions?.has(PermissionsBitField.Flags.ManageMessages)) {
-             return interaction.reply({ content: 'I need permissions to Send Messages, Embed Links, and Manage Messages in this channel for monitoring to work.', ephemeral: true });
-        }
-
-        if (serverIdInput) {
-            if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
-                return interaction.reply({
-                    content: 'You need Administrator permissions to start monitoring a server using its ID. You can still use the command without an ID to select from recent servers.',
-                    ephemeral: true
-                });
-            }
-        }
-
-        await interaction.deferReply({ ephemeral: true });
+        const channelId = interaction.channelId;
 
         try {
-            let embedToSend;
-            let serverIdToMonitor = serverIdInput;
-            let replyMessage = 'Select a server from the menu or provide an ID.';
+            await cleanupPreviousMonitorMessage(channel, channelId);
+
+            let serverIdToMonitor = null;
+            let embed = createInitialEmbed();
+            let responseMessage = 'Select a server from the menu below.';
 
             if (serverIdInput) {
-                const data = await fetchServerData(serverIdInput);
-                if (data?.serverInfo) {
-                    addOrUpdateRecentServer(data.serverInfo);
-                    embedToSend = buildServerEmbed(data.serverInfo, serverIdInput);
-                    replyMessage = `Monitoring for server \`${serverIdInput}\` (${data.serverInfo.attributes.name}) started in this channel by an Administrator.`;
+                const serverData = await fetchServerData(serverIdInput);
+
+                if (serverData?.serverInfo) {
+                    addOrUpdateRecentServer(serverData.serverInfo);
+                    serverIdToMonitor = serverIdInput;
+                    embed = buildServerEmbed(serverData.serverInfo, serverIdInput);
+                    responseMessage = `Monitoring is enabled for server \`${serverIdInput}\` in this channel.`;
                 } else {
-                    embedToSend = buildServerEmbed(null, serverIdInput);
-                    replyMessage = `Could not find server with ID \`${serverIdInput}\`. Monitoring not started.`;
-                    serverIdToMonitor = null;
+                    embed = buildServerEmbed(null, serverIdInput);
+                    responseMessage = `Server \`${serverIdInput}\` was not found or is unavailable.`;
                 }
-            } else {
-                embedToSend = createInitialEmbed();
-                serverIdToMonitor = null;
-                replyMessage = 'Select a server from the menu.'
             }
 
-            const selectMenuRow = createServerSelectionMenu(getRecentServers());
-            const message = await channel.send({ embeds: [embedToSend], components: [selectMenuRow] });
+            const menu = createServerSelectionMenu(getRecentServers());
+            const monitorMessage = await channel.send({
+                embeds: [embed],
+                components: [menu],
+            });
 
-            addOrUpdateMonitoredMessage(channelId, message.id, serverIdToMonitor);
+            addOrUpdateMonitoredMessage(channelId, monitorMessage.id, serverIdToMonitor);
 
-            await interaction.editReply({ content: replyMessage });
-
-            setTimeout(() => {
-                interaction.deleteReply()
-                    .catch(e => {
-                        if (e.code !== 10062) {
-                            console.error("[Command Server] Could not delete ephemeral reply after timeout:", e);
-                        }
-                    });
-            }, 7000);
-
+            await interaction.editReply({ content: responseMessage });
         } catch (error) {
-            console.error('[Command Server] Error executing /server command:', error);
-            await interaction.editReply({ content: 'An error occurred while executing the command.' }).catch(e => console.error("Failed to edit error reply:", e));
+            logger.error('Failed to execute /server command.', error);
+
+            if (interaction.deferred || interaction.replied) {
+                await interaction.editReply({
+                    content: 'Failed to configure monitoring. Check bot permissions and try again.',
+                }).catch(() => null);
+            }
         }
     },
 };

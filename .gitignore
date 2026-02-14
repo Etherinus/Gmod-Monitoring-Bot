@@ -1,0 +1,26 @@
+﻿# dependencies
+node_modules/
+
+# environment
+.env
+.env.local
+.env.*.local
+
+# runtime files
+monitoring_state.json
+*.log
+logs/
+
+# test output
+coverage/
+.nyc_output/
+
+# editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# temporary
+*.tmp
+*.temp

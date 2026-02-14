@@ -1,120 +1,156 @@
-const { Events, REST, Routes, ActivityType } = require('discord.js');
-const fs = require('node:fs');
-const path = require('node:path');
-const config = require('../config');
-const { loadMonitoringState, getMonitoredMessages, deleteMonitoredMessage } = require('../services/MonitoringStateService');
+﻿const { ActivityType, Events } = require('discord.js');
 const { fetchServerData } = require('../services/BattleMetricsService');
-const { buildServerEmbed, createServerSelectionMenu } = require('../utils/discordUtils');
-const { UPDATE_INTERVAL_MS, ERROR_CODES_TO_REMOVE_MONITOR } = require('../utils/constants');
+const { loadCommands, registerCommands } = require('../services/CommandService');
+const { deleteMonitoredMessage, getMonitoredEntries, loadMonitoringState } = require('../services/MonitoringStateService');
+const { buildServerEmbed } = require('../utils/discordUtils');
+const { DISCORD_UPDATE_CONCURRENCY, ERROR_CODES_TO_REMOVE_MONITOR } = require('../utils/constants');
+const { createLogger } = require('../utils/logger');
 
-async function updateMonitoredMessagesTask(client) {
-    if (!client.isReady()) {
-        console.log('[Update Task] Client is not ready yet, skipping update.');
-        return;
-    }
-    console.log('[Update Task] Starting message update task...');
+const logger = createLogger('ReadyEvent');
 
-    const monitored = getMonitoredMessages();
-    if (monitored.size === 0) {
-        return;
-    }
+let isUpdateInProgress = false;
 
-    let updatedCount = 0;
-    const updatePromises = [];
+async function runWithConcurrency(items, limit, worker) {
+    const queue = [...items];
+    const workerCount = Math.max(1, Math.min(limit, queue.length));
 
-    for (const [channelId, monitorInfo] of monitored.entries()) {
-        if (!monitorInfo?.messageId || !monitorInfo.serverId) {
-            continue;
+    const workers = Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+            const next = queue.shift();
+            await worker(next);
+        }
+    });
+
+    await Promise.all(workers);
+}
+
+async function updateSingleMonitor(client, [channelId, monitorInfo], serverDataMap) {
+    try {
+        const channel = await client.channels.fetch(channelId).catch(() => null);
+        if (!channel?.isTextBased()) {
+            deleteMonitoredMessage(channelId);
+            return false;
         }
 
-        const promise = (async () => {
-            try {
-                const channel = await client.channels.fetch(channelId).catch(() => null);
-                if (!channel?.isTextBased()) {
-                    console.warn(`[Update Task] Channel ${channelId} not found or not text-based. Removing monitoring.`);
-                    deleteMonitoredMessage(channelId);
-                    return;
-                }
-
-                const message = await channel.messages.fetch(monitorInfo.messageId).catch(() => null);
-                if (!message) {
-                    console.warn(`[Update Task] Message ${monitorInfo.messageId} in channel ${channelId} not found. Removing monitoring.`);
-                    deleteMonitoredMessage(channelId);
-                    return;
-                }
-
-                if (!message.editable) {
-                    console.warn(`[Update Task] No permission to edit message ${monitorInfo.messageId} in channel ${channelId}. Skipping update.`);
-                    return;
-                }
-
-                const data = await fetchServerData(monitorInfo.serverId);
-                const newEmbed = buildServerEmbed(data?.serverInfo, monitorInfo.serverId);
-
-                await message.edit({ embeds: [newEmbed]});
-                updatedCount++;
-
-            } catch (error) {
-                if (ERROR_CODES_TO_REMOVE_MONITOR.includes(error.code)) {
-                    console.warn(`[Update Task] Discord API error (${error.code}) while updating ${channelId}/${monitorInfo?.messageId}. Removing monitoring.`);
-                    deleteMonitoredMessage(channelId);
-                } else {
-                    console.error(`[Update Task] Unknown error while updating ${channelId}/${monitorInfo?.messageId}:`, error)
-                }
+        const message = await channel.messages.fetch(monitorInfo.messageId).catch(() => null);
+        if (!message || !message.editable) {
+            if (!message) {
+                deleteMonitoredMessage(channelId);
             }
-        })();
-        updatePromises.push(promise);
-    }
+            return false;
+        }
 
-    await Promise.allSettled(updatePromises);
-    if (updatedCount > 0) {
-        console.log(`[Update Task] Updated ${updatedCount} monitoring messages.`);
+        const serverData = serverDataMap.get(monitorInfo.serverId) || null;
+        await message.edit({
+            embeds: [buildServerEmbed(serverData?.serverInfo, monitorInfo.serverId)],
+        });
+
+        return true;
+    } catch (error) {
+        if (ERROR_CODES_TO_REMOVE_MONITOR.includes(error.code)) {
+            deleteMonitoredMessage(channelId);
+            return false;
+        }
+
+        logger.error('Failed to update monitoring message.', {
+            channelId,
+            messageId: monitorInfo?.messageId,
+            error,
+        });
+        return false;
     }
 }
 
+async function runMonitoringUpdate(client) {
+    if (!client.isReady()) {
+        return;
+    }
+
+    if (isUpdateInProgress) {
+        logger.debug('Skipping tick because previous update is still running.');
+        return;
+    }
+
+    isUpdateInProgress = true;
+
+    try {
+        const entries = getMonitoredEntries().filter(([, monitorInfo]) => (
+            monitorInfo?.messageId && monitorInfo?.serverId
+        ));
+
+        if (entries.length === 0) {
+            return;
+        }
+
+        const uniqueServerIds = [...new Set(entries.map(([, info]) => info.serverId))];
+        const serverDataPairs = await Promise.all(uniqueServerIds.map(async serverId => {
+            const data = await fetchServerData(serverId);
+            return [serverId, data];
+        }));
+
+        const serverDataMap = new Map(serverDataPairs);
+
+        let updatedCount = 0;
+        await runWithConcurrency(entries, DISCORD_UPDATE_CONCURRENCY, async entry => {
+            if (await updateSingleMonitor(client, entry, serverDataMap)) {
+                updatedCount += 1;
+            }
+        });
+
+        if (updatedCount > 0) {
+            logger.info('Updated monitoring messages.', { updatedCount });
+        }
+    } finally {
+        isUpdateInProgress = false;
+    }
+}
+
+async function maybeRegisterCommands(client, commands) {
+    const config = client.appConfig;
+    if (!config.autoRegisterCommands) {
+        logger.info('Auto command registration disabled. Run `npm run register` manually when needed.');
+        return;
+    }
+
+    const result = await registerCommands({
+        token: config.token,
+        clientId: config.clientId,
+        guildId: config.guildId,
+        commands,
+    });
+
+    logger.info('Commands registered.', result);
+}
 
 module.exports = {
     name: Events.ClientReady,
     once: true,
     async execute(client) {
-        console.log(`Bot logged in as ${client.user.tag}`);
+        const config = client.appConfig;
 
+        logger.info(`Bot connected as ${client.user.tag}.`);
         client.user.setActivity('Gmod servers', { type: ActivityType.Watching });
 
         await loadMonitoringState();
 
-        const commands = [];
-        const commandsPath = path.join(__dirname, '..', 'commands');
-        const commandFiles = fs.readdirSync(commandsPath).filter(file => file.endsWith('.js'));
-
-        for (const file of commandFiles) {
-            const filePath = path.join(commandsPath, file);
-            const command = require(filePath);
-            if ('data' in command && 'execute' in command) {
-                commands.push(command.data.toJSON());
-                client.commands.set(command.data.name, command);
-                console.log(`[Command Loader] Command /${command.data.name} loaded.`);
-            } else {
-                console.warn(`[Command Loader] The file ${filePath} is missing 'data' or 'execute'.`);
-            }
-        }
-
-        const rest = new REST({ version: '10' }).setToken(config.token);
-
+        const commands = loadCommands(client);
         try {
-            console.log(`[Command Loader] Started registering ${commands.length} application (/) commands.`);
-            const data = await rest.put(
-                Routes.applicationGuildCommands(config.clientId, config.guildId),
-                { body: commands },
-            );
-            console.log(`[Command Loader] Successfully registered ${data.length} application commands for guild ${config.guildId}.`);
-
+            await maybeRegisterCommands(client, commands);
         } catch (error) {
-            console.error('[Command Loader] Error registering commands:', error);
+            logger.error('Automatic command registration failed.', error);
         }
 
-        setTimeout(() => updateMonitoredMessagesTask(client), 5000);
-        setInterval(() => updateMonitoredMessagesTask(client), UPDATE_INTERVAL_MS);
-        console.log(`[Ready Event] Monitoring auto-update started with an interval of ${UPDATE_INTERVAL_MS / 1000} seconds.`);
+        setTimeout(() => {
+            void runMonitoringUpdate(client);
+        }, 5000);
+
+        setInterval(() => {
+            void runMonitoringUpdate(client);
+        }, config.updateIntervalMs);
+
+        logger.info('Monitoring scheduler started.', {
+            intervalMs: config.updateIntervalMs,
+            commandCount: commands.length,
+        });
     },
 };
